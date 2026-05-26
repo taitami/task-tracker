@@ -1,0 +1,13 @@
+[Unit]
+Description=MyWebApp Task Tracker (IaC Distributed)
+After=network.target
+
+[Service]
+Type=simple
+User=app
+WorkingDirectory=/var/www/mywebapp
+ExecStart=/usr/bin/node dist/index.js --port=5200 --dbhost={{ db_internal_ip }} --dbuser=app --dbpass=app_password --dbname=mywebapp_db
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

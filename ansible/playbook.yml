@@ -1,19 +1,137 @@
 ---
-- name: Setup Common configurations on all nodes
+- name: Налаштування спільного оточення та користувачів
   hosts: all
   become: yes
-  roles:
-    - common
+  tasks:
+    - name: Створення груп користувачів
+      apt:
+        update_cache: yes
+        name: [ 'curl', 'git' ]
+        state: present
 
-- name: Setup Database node
-  hosts: db
-  become: yes
-  roles:
-    - db
+    - name: Створення користувачів системи
+      user:
+        name: "{{ item }}"
+        shell: /bin/bash
+        groups: sudo
+        append: yes
+      loop: [ 'student', 'teacher', 'operator' ]
 
-- name: Setup Worker node (Web App & Nginx)
-  hosts: workers
+    - name: Обмеження прав для operator через sudoers.d
+      template:
+        src: templates/operator_sudoers.j2
+        dest: /etc/sudoers.d/operator
+        mode: '0440'
+        validate: '/usr/sbin/visudo -cf %s'
+
+- name: Конфігурування ВМ Бази Даних (VM2 db)
+  hosts: db_nodes
   become: yes
-  roles:
-    - webapp
-    - nginx
+  tasks:
+    - name: Встановлення MariaDB Server
+      apt:
+        name: mariadb-server
+        state: present
+
+    - name: Налаштування MariaDB для прослуховування мережевого інтерфейсу
+      lineinfile:
+        path: /etc/mysql/mariadb.conf.d/50-server.cnf
+        regexp: '^bind-address'
+        line: 'bind-address = 0.0.0.0' 
+      notify: Restart MariaDB
+
+    - name: Запуск та ввімкнення MariaDB
+      systemd:
+        name: mariadb
+        state: started
+        enabled: yes
+
+    - name: Створення бази даних
+      mysql_db:
+        name: mywebapp_db
+        state: present
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+
+    - name: Створення користувача БД та надання прав для VM worker
+      mysql_user:
+        name: app
+        password: app_password
+        priv: 'mywebapp_db.*:ALL'
+        host: '%'
+        state: present
+        login_unix_socket: /var/run/mysqld/mysqld.sock
+
+  handlers:
+    - name: Restart MariaDB
+      systemd:
+        name: mariadb
+        state: restarted
+
+- name: Конфігурування ВМ Додатка та Проксі (VM1 worker)
+  hosts: worker_nodes
+  become: yes
+  vars:
+    db_internal_ip: "{{ hostvars['db_server']['ansible_host'] }}"
+  tasks:
+    - name: Встановлення Node.js, NPM та Nginx
+      apt:
+        name: [ 'nginx', 'nodejs', 'npm' ]
+        state: present
+
+    - name: Створення системного користувача app для застосунку
+      user:
+        name: app
+        shell: /bin/false
+        create_home: yes
+        home: /var/www/mywebapp
+        system: yes
+
+    - name: Створення файлу gradebook
+      copy:
+        content: "16\n"
+        dest: /home/student/gradebook
+        owner: student
+        group: student
+        mode: '0644'
+
+    - name: Копіювання конфігурацій додатка (Systemd Service)
+      template:
+        src: templates/mywebapp.service.j2
+        dest: /etc/systemd/system/mywebapp.service
+        mode: '0644'
+      notify: Reload Systemd
+
+    - name: Налаштування Nginx Reverse Proxy
+      template:
+        src: templates/nginx_default.j2
+        dest: /etc/nginx/sites-available/mywebapp
+        mode: '0644'
+      notify: Restart Nginx
+
+    - name: Активація конфігурації Nginx
+      file:
+        src: /etc/nginx/sites-available/mywebapp
+        dest: /etc/nginx/sites-enabled/mywebapp
+        state: link
+
+    - name: Видалення дефолтного сайту Nginx
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart Nginx
+
+    - name: Запуск та ввімкнення сервісу застосунку
+      systemd:
+        name: mywebapp
+        state: started
+        enabled: yes
+
+  handlers:
+    - name: Reload Systemd
+      systemd:
+        daemon_reload: yes
+
+    - name: Restart Nginx
+      systemd:
+        name: nginx
+        state: restarted
